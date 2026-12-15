@@ -10,6 +10,9 @@ include("util.jl")
     @testset "Utility functions" begin
         include("utilities_test.jl")
     end
+    @testset "Token file permissions" begin
+        include("permissions_test.jl")
+    end
     with_temp_depot() do
         include("tests.jl")
     end
