@@ -268,12 +268,18 @@ function step(state::NoAuthentication)::Union{RequestLogin, Failure}
     scope = get(auth_config, "device_token_scope", nothing)
     is_device = "device" in get(auth_config, "auth_flows", [])
     if is_device
-        # These endpoints come from the server's reply and are later sent the device
-        # code and the refresh token, so they must be well-formed http(s) URLs.
-        for key in ("device_authorization_endpoint", "device_token_endpoint", "device_token_refresh_url")
+        # These endpoints come from the server's reply and are sent the device code,
+        # so they must be well-formed http(s) URLs. (The refresh URL is only needed
+        # later; an invalid one is dropped below rather than failing the login.)
+        for key in ("device_authorization_endpoint", "device_token_endpoint")
             msg = url_error(auth_config[key], state.server)
             msg === nothing || return GenericError("Invalid `$key` in auth configuration: $msg")
         end
+    end
+    refresh_url = if is_device
+        checked_refresh_url(get(auth_config, "device_token_refresh_url", ""), state.server)
+    else
+        ""
     end
     success, challenge, body_or_response = if is_device
         fetch_device_code(state, auth_config["device_authorization_endpoint"], scope)
@@ -287,7 +293,7 @@ function step(state::NoAuthentication)::Union{RequestLogin, Failure}
             challenge,
             body_or_response,
             get(auth_config, "device_token_endpoint", ""),
-            get(auth_config, "device_token_refresh_url", ""),
+            refresh_url,
         )
     else
         return HttpError(body_or_response)
@@ -497,7 +503,8 @@ function step(state::RequestLogin)::Union{ClaimToken, Failure}
     url = if is_device
         string(state.response["verification_uri_complete"])
     else
-        "$(state.server)/$(state.auth_suffix)/response?$(state.response)"
+        # The response is the raw body of the /challenge reply, which may end in a newline
+        "$(state.server)/$(state.auth_suffix)/response?$(strip(state.response))"
     end
     # The URL is (partly) chosen by the server; it is handed to the OS to open.
     msg = url_error(url, state.server)
@@ -650,7 +657,11 @@ function step(state::ClaimToken)::Union{ClaimToken, HasNewToken, Failure}
         end
 
         if haskey(body, "token")
-            return HasNewToken(state.server, body["token"])
+            token = body["token"]
+            if token isa AbstractDict && haskey(token, "refresh_url")
+                token["refresh_url"] = checked_refresh_url(token["refresh_url"], state.server)
+            end
+            return HasNewToken(state.server, token)
         elseif haskey(body, "expiry") # time at which the response/challenge pair will expire on the server
             return ClaimToken(
                 state.server,
@@ -837,13 +848,36 @@ The URL must be an absolute `https://` URL (or `http://` if `server` itself uses
 function url_error(url, server::AbstractString)
     url isa AbstractString || return "expected a string, got $(typeof(url))"
     occursin(SAFE_URL_REGEX, url) || return "URL contains characters that are not allowed"
-    m = match(r"^([A-Za-z][A-Za-z0-9+.\-]*)://[^/?#]+", url)
-    m === nothing && return "not an absolute URL with a host"
+    m = match(r"^([A-Za-z][A-Za-z0-9+.\-]*)://([^/?#]*)", url)
+    m === nothing && return "not an absolute URL"
     scheme = lowercase(m.captures[1])
     allowed = startswith(lowercase(server), "http://") ? ("https", "http") : ("https",)
     scheme in allowed ||
         return "URL scheme must be $(join(allowed, " or ")), got '$(scheme)'"
+    # The authority must be a plain host name or IP address with an optional port:
+    # no userinfo ("user@host"), which could disguise the real host.
+    occursin(HOST_PORT_REGEX, m.captures[2]) ||
+        return "URL must have a plain host name, got '$(m.captures[2])'"
     return nothing
+end
+
+# A host name (letters, digits, '-', '_', '.'), IPv4 address or bracketed IPv6
+# address, optionally followed by a port number.
+const HOST_PORT_REGEX = r"^(?:[A-Za-z0-9_](?:[A-Za-z0-9\-_.]*[A-Za-z0-9_])?|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?$"
+
+"""
+    checked_refresh_url(url, server) -> String
+
+Returns `url` if it passes [`url_error`](@ref), or an empty string (with a warning)
+otherwise. The refresh URL is stored in auth.toml and later sent the refresh token,
+both by PkgAuthentication and by Pkg itself, so an invalid one must not be stored.
+An empty refresh URL makes the next refresh fail, which leads to a fresh login.
+"""
+function checked_refresh_url(url, server::AbstractString)
+    msg = url_error(url, server)
+    msg === nothing && return String(url)
+    @warn "Ignoring refresh URL from authentication server; you will need to log in again when the token expires: $msg"
+    return ""
 end
 
 @static if Sys.iswindows()

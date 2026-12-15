@@ -117,3 +117,43 @@ end
             PkgAuthentication.NoAuthentication
     end
 end
+
+@testset "url_error host checks" begin
+    server = "https://juliahub.example.com"
+    ok(url) = PkgAuthentication.url_error(url, server) === nothing
+    @test ok("https://juliahub.example.com:8443/x")
+    @test ok("https://127.0.0.1:8888/")
+    @test ok("https://[::1]:8443/x")
+    @test ok("https://internal_host.example.com/")
+    @test !ok("https://@/")
+    @test !ok("https://:/x")
+    @test !ok("https://:8443/x")
+    @test !ok("https://juliahub.example.com@evil.example/")
+    @test !ok("https://user:pass@juliahub.example.com/")
+    @test !ok("https://juliahub.example.com:/x")
+    @test !ok("https://juliahub.example.com:123456/x")
+    @test !ok("https://.example.com/")
+    @test !ok("https://juliahub%2eexample.com/")
+end
+
+@testset "checked_refresh_url" begin
+    server = "https://juliahub.example.com"
+    good = "https://juliahub.example.com/auth/renew/token.toml/device/"
+    @test PkgAuthentication.checked_refresh_url(good, server) == good
+    for bad in ["", "/auth/renew", "http://juliahub.example.com/renew", "file:///tmp/x", nothing, 1]
+        @test (@test_logs (:warn,) PkgAuthentication.checked_refresh_url(bad, server)) == ""
+    end
+end
+
+@testset "classic login URL tolerates whitespace around the challenge response" begin
+    opened = String[]
+    PkgAuthentication.register_open_browser_hook(url -> push!(opened, url))
+    try
+        server = "https://juliahub.example.com"
+        state = PkgAuthentication.RequestLogin(server, "auth", "challenge", "abc123\n", "", "")
+        @test PkgAuthentication.step(state) isa PkgAuthentication.ClaimToken
+        @test opened == ["https://juliahub.example.com/auth/response?abc123"]
+    finally
+        PkgAuthentication.clear_open_browser_hook()
+    end
+end
