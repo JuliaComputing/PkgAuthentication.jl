@@ -42,3 +42,78 @@ end
         ),
     ) == "client_id=foo"
 end
+
+@testset "url_error" begin
+    https_server = "https://juliahub.example.com"
+    http_server = "http://localhost:8888/"
+    ok(url, server = https_server) = PkgAuthentication.url_error(url, server) === nothing
+
+    # Accepted
+    @test ok("https://juliahub.example.com/auth/device?user_code=ABCD-1234")
+    @test ok("https://auth.example.com/device?user_code=X&client_id=device")
+    @test ok("https://juliahub.example.com/a%20b/c?d=e#frag")
+    @test ok("HTTPS://juliahub.example.com/")
+    @test ok("http://localhost:8888/auth/device?user_code=X", http_server)
+    @test ok("https://localhost:8888/auth/device", http_server)
+
+    # Scheme
+    @test !ok("http://juliahub.example.com/auth/device")  # no downgrade from an https server
+    @test !ok("file:///C:/Windows/System32/calc.exe")
+    @test !ok("file://attacker/share/x.exe")
+    @test !ok("ms-settings://x")
+    @test !ok("javascript://x")
+
+    # Not absolute URLs
+    @test !ok("C:\\Windows\\System32\\calc.exe")
+    @test !ok("\\\\attacker\\share\\x.exe")
+    @test !ok("//attacker/share")
+    @test !ok("https://")
+    @test !ok("/auth/device")
+    @test !ok("")
+
+    # Characters that a shell or cmd.exe would interpret
+    for bad in [" ", "\"", "^", "|", "<", ">", "`", "\\", "{", "}", "\n", "\r", "\t", "\0", "\e", "é"]
+        @test !ok("https://juliahub.example.com/x?a=1$(bad)b")
+    end
+    @test !ok("https://x/?a=1&calc.exe & echo pwned")
+    @test !ok("https://x/\"&calc.exe&\"")
+    @test !ok("-a/System/Applications/Calculator.app")
+
+    # Non-strings from JSON
+    @test !ok(nothing)
+    @test !ok(42)
+    @test !ok(["https://x/"])
+end
+
+@testset "open_browser refuses unsafe URLs" begin
+    @test_throws ArgumentError PkgAuthentication.open_browser("https://x/?a=1&calc.exe & echo pwned")
+    @test_throws ArgumentError PkgAuthentication.open_browser("file:///etc/passwd")
+    @test_throws ArgumentError PkgAuthentication.open_browser("C:\\pocC.bat")
+end
+
+@testset "state machine rejects server-supplied URLs" begin
+    server = "https://juliahub.example.com"
+    # Device flow: verification_uri_complete is rejected before anything is opened
+    for bad in ["https://juliahub.example.com/device?a=1&calc.exe & echo pwned", "file:///C:/x.bat"]
+        state = PkgAuthentication.RequestLogin(
+            server, "auth", "",
+            Dict{String, Any}(
+                "verification_uri_complete" => bad, "device_code" => "dc", "expires_in" => 60
+            ),
+            "https://juliahub.example.com/auth/token",
+            "https://juliahub.example.com/auth/renew",
+        )
+        @test PkgAuthentication.step(state) isa PkgAuthentication.GenericError
+    end
+    # Classic flow: the challenge response is appended to the URL
+    state = PkgAuthentication.RequestLogin(server, "auth", "challenge", "x&calc.exe & y", "", "")
+    @test PkgAuthentication.step(state) isa PkgAuthentication.GenericError
+
+    # A stored refresh URL that fails validation is not sent the refresh token
+    for bad in ["http://juliahub.example.com/renew", "file:///tmp/x", "not a url"]
+        token = Dict{String, Any}("refresh_token" => "secret", "refresh_url" => bad)
+        state = PkgAuthentication.NeedRefresh(server, "auth", token)
+        @test (@test_logs (:warn,) PkgAuthentication.step(state)) isa
+            PkgAuthentication.NoAuthentication
+    end
+end

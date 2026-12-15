@@ -266,7 +266,16 @@ end
 function step(state::NoAuthentication)::Union{RequestLogin, Failure}
     auth_config = get_auth_configuration(state)
     scope = get(auth_config, "device_token_scope", nothing)
-    success, challenge, body_or_response = if "device" in get(auth_config, "auth_flows", [])
+    is_device = "device" in get(auth_config, "auth_flows", [])
+    if is_device
+        # These endpoints come from the server's reply and are later sent the device
+        # code and the refresh token, so they must be well-formed http(s) URLs.
+        for key in ("device_authorization_endpoint", "device_token_endpoint", "device_token_refresh_url")
+            msg = url_error(auth_config[key], state.server)
+            msg === nothing || return GenericError("Invalid `$key` in auth configuration: $msg")
+        end
+    end
+    success, challenge, body_or_response = if is_device
         fetch_device_code(state, auth_config["device_authorization_endpoint"], scope)
     else
         initiate_browser_challenge(state)
@@ -377,10 +386,18 @@ Base.show(io::IO, s::NeedRefresh) =
     print(io, "NeedRefresh($(s.server), $(s.auth_suffix), <REDACTED>)")
 
 function step(state::NeedRefresh)::Union{HasNewToken, NoAuthentication}
+    refresh_url = state.token["refresh_url"]
+    msg = url_error(refresh_url, state.server)
+    if msg !== nothing
+        # Do not send the refresh token to an invalid URL (e.g. one stored in an
+        # auth.toml written by an older version); authenticate from scratch instead.
+        @warn "Ignoring stored refresh URL: $msg"
+        return NoAuthentication(state.server, state.auth_suffix)
+    end
     refresh_token = state.token["refresh_token"]
     output = IOBuffer()
     response = Downloads.request(
-        state.token["refresh_url"];
+        refresh_url;
         method = "GET",
         headers = ["Authorization" => "Bearer $refresh_token"],
         output = output,
@@ -482,6 +499,9 @@ function step(state::RequestLogin)::Union{ClaimToken, Failure}
     else
         "$(state.server)/$(state.auth_suffix)/response?$(state.response)"
     end
+    # The URL is (partly) chosen by the server; it is handed to the OS to open.
+    msg = url_error(url, state.server)
+    msg === nothing || return GenericError("Refusing to open login URL from server: $msg")
 
     success = open_browser(url)
     if success && is_device
@@ -798,6 +818,49 @@ function token_path(url::AbstractString)
     return get(ENV, "JULIA_PKG_TOKEN_PATH", default)
 end
 
+# Characters allowed in URLs received from the server: the RFC 3986 unreserved and
+# reserved characters, plus '%' for percent-encoding. Notably excludes whitespace,
+# control characters, non-ASCII characters, and `"`, `\`, `<`, `>`, `^`, `|`,
+# `` ` ``, `{`, `}` (which have special meaning to shells and to cmd.exe).
+const SAFE_URL_REGEX = r"^[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+$"
+
+"""
+    url_error(url, server) -> Union{Nothing, String}
+
+Checks a URL received from the authentication `server` (an endpoint from its
+configuration, a stored refresh URL, or a login page to open in the browser).
+Returns `nothing` if it is acceptable, or a message explaining why it is not.
+
+The URL must be an absolute `https://` URL (or `http://` if `server` itself uses
+`http://`, e.g. for local testing) made up only of characters valid in a URL.
+"""
+function url_error(url, server::AbstractString)
+    url isa AbstractString || return "expected a string, got $(typeof(url))"
+    occursin(SAFE_URL_REGEX, url) || return "URL contains characters that are not allowed"
+    m = match(r"^([A-Za-z][A-Za-z0-9+.\-]*)://[^/?#]+", url)
+    m === nothing && return "not an absolute URL with a host"
+    scheme = lowercase(m.captures[1])
+    allowed = startswith(lowercase(server), "http://") ? ("https", "http") : ("https",)
+    scheme in allowed ||
+        return "URL scheme must be $(join(allowed, " or ")), got '$(scheme)'"
+    return nothing
+end
+
+@static if Sys.iswindows()
+    # Opens the URL with its default handler, without going through cmd.exe.
+    function shell_open(url::AbstractString)
+        SW_SHOWNORMAL = Cint(1)
+        r = ccall(
+            (:ShellExecuteW, "shell32"), stdcall, Ptr{Cvoid},
+            (Ptr{Cvoid}, Cwstring, Cwstring, Ptr{Cvoid}, Ptr{Cvoid}, Cint),
+            C_NULL, "open", url, C_NULL, C_NULL, SW_SHOWNORMAL,
+        )
+        # ShellExecuteW returns a value greater than 32 on success
+        UInt(r) > 32 || error("ShellExecuteW failed with code $(UInt(r))")
+        return nothing
+    end
+end
+
 const OPEN_BROWSER_HOOK = Ref{Union{Base.Callable, Nothing}}(nothing)
 
 function register_open_browser_hook(f::Base.Callable)
@@ -813,6 +876,11 @@ end
 
 function open_browser(url::AbstractString)
     assert_interactive_allowed()
+    # Defense in depth: callers should already have validated the URL against the
+    # server with url_error. Never hand anything but a plain http(s) URL to the OS.
+    if !occursin(SAFE_URL_REGEX, url) || !occursin(r"^https?://"i, url)
+        throw(ArgumentError("Refusing to open a URL that is not a plain http(s) URL."))
+    end
     @debug "opening auth in browser"
     printstyled(
         "Authentication required: please authenticate in browser.\n";
@@ -834,8 +902,12 @@ function open_browser(url::AbstractString)
                 @info "error executing browser hook" exception = (err, catch_backtrace())
                 return false
             end
-        elseif Sys.iswindows() || detectwsl()
-            run(`cmd.exe /c "start $url"`; wait = false)
+        elseif Sys.iswindows()
+            shell_open(url)
+        elseif detectwsl()
+            # Hand the URL to the Windows default handler without cmd.exe, which
+            # would interpret characters such as & and | in the URL.
+            run(`rundll32.exe url.dll,FileProtocolHandler $url`; wait = false)
         elseif Sys.isapple()
             run(`open $url`; wait = false)
         elseif Sys.islinux() || Sys.isbsd()
