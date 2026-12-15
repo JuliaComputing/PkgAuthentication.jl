@@ -32,7 +32,6 @@ jobs:
           - '1.6'
           - '1.7'
           - '1.8'
-          - '1.9'
           - '1.10'
           - '1.11'
           - '1' # automatically expands to the latest stable 1.x release
@@ -44,15 +43,21 @@ jobs:
         # We still want to run CI on Windows and MacOS for some Julia versions, so
         # so doing that for nightly and the latest release.
         include:
+          # Julia 1.9's bundled libopenlibm requests an executable stack, which the
+          # glibc on ubuntu-latest (26.04) refuses to load, so keep 1.9 on 24.04.
+          - os: ubuntu-24.04
+            version: '1.9'
+            arch: x64
+          # macOS-latest runners are Apple Silicon.
           - os: macOS-latest
             version: '1'
-            arch: x64
+            arch: aarch64
           - os: windows-latest
             version: '1'
             arch: x64
           - os: macOS-latest
             version: 'nightly'
-            arch: x64
+            arch: aarch64
           - os: windows-latest
             version: 'nightly'
             arch: x64
