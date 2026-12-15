@@ -155,6 +155,7 @@ Base.show(io::IO, s::NeedAuthentication) =
 function step(state::NeedAuthentication)::Union{HasToken, NoAuthentication}
     path = token_path(state.server)
     if isfile(path)
+        restrict_token_file(path)
         toml = TOML.parsefile(path)
         if is_token_valid(toml)
             return HasToken(state.server, state.auth_suffix, mtime(path), toml)
@@ -441,11 +442,8 @@ function step(state::HasNewToken)::Union{HasNewToken, Success, Failure}
         return GenericError("Failed to write token.")
     end
     path = token_path(state.server)
-    mkpath(dirname(path))
     try
-        open(path, "w") do io
-            TOML.print(io, state.token)
-        end
+        write_token_file(path, state.token)
         if TOML.parsefile(path) == state.token
             return Success(state.token)
         else
@@ -726,6 +724,40 @@ function HttpError(response::Downloads.RequestError)::HttpError
 end
 
 ## utils
+
+# auth.toml holds bearer credentials: keep it readable by its owner only.
+function restrict_token_file(path::AbstractString)
+    Sys.isunix() || return nothing  # Windows: the file inherits its directory's ACL
+    try
+        filemode(path) & 0o077 == 0 || chmod(path, 0o600)
+        dir = dirname(path)
+        filemode(dir) & 0o077 == 0 || chmod(dir, 0o700)
+    catch err
+        @debug "could not restrict permissions of token file" path exception = err
+    end
+    return nothing
+end
+
+function write_token_file(path::AbstractString, token::AbstractDict)
+    dir = dirname(path)
+    mkpath(dirname(dir))           # the depot and servers/ keep the umask: they may be shared
+    isdir(dir) || mkdir(dir; mode = 0o700)
+    # mktemp creates the file 0600 before any secret is written; the rename is atomic,
+    # so readers never see a truncated or world-readable file.
+    tmp, io = mktemp(dir; cleanup = false)
+    try
+        TOML.print(io, token)
+        close(io)
+        Sys.isunix() && chmod(tmp, 0o600)
+        mv(tmp, path; force = true)
+    catch
+        close(io)
+        rm(tmp; force = true)
+        rethrow()
+    end
+    restrict_token_file(path)
+    return nothing
+end
 
 is_new_auth_mechanism() =
     isdefined(Pkg, :PlatformEngines) &&
