@@ -155,6 +155,7 @@ Base.show(io::IO, s::NeedAuthentication) =
 function step(state::NeedAuthentication)::Union{HasToken, NoAuthentication}
     path = token_path(state.server)
     if isfile(path)
+        restrict_token_file(path)
         toml = TOML.parsefile(path)
         if is_token_valid(toml)
             return HasToken(state.server, state.auth_suffix, mtime(path), toml)
@@ -441,11 +442,8 @@ function step(state::HasNewToken)::Union{HasNewToken, Success, Failure}
         return GenericError("Failed to write token.")
     end
     path = token_path(state.server)
-    mkpath(dirname(path))
     try
-        open(path, "w") do io
-            TOML.print(io, state.token)
-        end
+        write_token_file(path, state.token)
         if TOML.parsefile(path) == state.token
             return Success(state.token)
         else
@@ -726,6 +724,76 @@ function HttpError(response::Downloads.RequestError)::HttpError
 end
 
 ## utils
+
+# The token file holds bearer credentials, so it is kept readable by its owner only
+# (0600). Its directory is tightened to 0700 only when it is the per-server
+# `servers/<host>` directory, which holds nothing else: the legacy `<depot>/token.toml`
+# location and `JULIA_PKG_TOKEN_PATH` can name the depot or any other directory, and
+# those may be shared on purpose. On Windows the mode bits do not apply: the file
+# inherits its directory's ACL.
+is_private_token_dir(file::AbstractString) =
+    basename(file) == "auth.toml" && basename(dirname(dirname(file))) == "servers"
+
+# A symlinked token file is written through, as `open(path, "w")` did, rather than
+# replaced by a regular file.
+function resolve_token_path(path::AbstractString)
+    islink(path) || return path
+    try
+        return realpath(path)
+    catch
+        return path # a dangling link is replaced
+    end
+end
+
+function restrict_token_file(path::AbstractString)
+    Sys.isunix() || return nothing
+    file = resolve_token_path(path)
+    try
+        filemode(file) & 0o077 == 0 || chmod(file, 0o600)
+        if is_private_token_dir(file)
+            dir = dirname(file)
+            filemode(dir) & 0o077 == 0 || chmod(dir, 0o700)
+        end
+    catch err
+        @debug "could not restrict the permissions of the token file" path exception = err
+    end
+    return nothing
+end
+
+function write_token_file(path::AbstractString, token::AbstractDict)
+    file = resolve_token_path(path)
+    dir = dirname(file)
+    isempty(dir) && (dir = ".")
+    if is_private_token_dir(file)
+        mkpath(dirname(dir)) # the depot and servers/ keep the umask: they may be shared
+        if !isdir(dir)
+            try
+                mkdir(dir; mode = 0o700)
+            catch
+                isdir(dir) || rethrow() # another process created it first
+            end
+        end
+    else
+        mkpath(dir)
+    end
+    # mktemp creates the file 0600 before any secret is written to it. Renaming it over
+    # the token file means readers see the old file or the new one, never a partial or
+    # missing one. `mv(...; force = true)` is not used: before Julia 1.13 it deletes the
+    # destination first.
+    tmp, io = mktemp(dir; cleanup = false)
+    try
+        TOML.print(io, token)
+        close(io)
+        Sys.isunix() && chmod(tmp, 0o600)
+        Base.Filesystem.rename(tmp, file)
+    catch
+        close(io)
+        rm(tmp; force = true)
+        rethrow()
+    end
+    restrict_token_file(file)
+    return nothing
+end
 
 is_new_auth_mechanism() =
     isdefined(Pkg, :PlatformEngines) &&
