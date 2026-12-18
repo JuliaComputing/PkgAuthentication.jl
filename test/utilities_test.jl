@@ -75,6 +75,9 @@ end
     for bad in [" ", "\"", "^", "|", "<", ">", "`", "\\", "{", "}", "\n", "\r", "\t", "\0", "\e", "é"]
         @test !ok("https://juliahub.example.com/x?a=1$(bad)b")
     end
+    # A trailing newline must not slip past the end-of-string anchor
+    @test !ok("https://juliahub.example.com/x\n")
+    @test !ok("https://juliahub.example.com\n")
     @test !ok("https://x/?a=1&calc.exe & echo pwned")
     @test !ok("https://x/\"&calc.exe&\"")
     @test !ok("-a/System/Applications/Calculator.app")
@@ -132,6 +135,8 @@ end
     @test !ok("https://user:pass@juliahub.example.com/")
     @test !ok("https://juliahub.example.com:/x")
     @test !ok("https://juliahub.example.com:123456/x")
+    @test !ok("https://juliahub.example.com:99999/x")
+    @test ok("https://juliahub.example.com:65535/x")
     @test !ok("https://.example.com/")
     @test !ok("https://juliahub%2eexample.com/")
 end
@@ -140,20 +145,11 @@ end
     server = "https://juliahub.example.com"
     good = "https://juliahub.example.com/auth/renew/token.toml/device/"
     @test PkgAuthentication.checked_refresh_url(good, server) == good
-    for bad in ["", "/auth/renew", "http://juliahub.example.com/renew", "file:///tmp/x", nothing, 1]
+    for bad in ["", "/auth/renew", "http://juliahub.example.com/renew", "file:///tmp/x", "$good\n", nothing, 1]
         @test (@test_logs (:warn,) PkgAuthentication.checked_refresh_url(bad, server)) == ""
     end
 end
 
-@testset "classic login URL tolerates whitespace around the challenge response" begin
-    opened = String[]
-    PkgAuthentication.register_open_browser_hook(url -> push!(opened, url))
-    try
-        server = "https://juliahub.example.com"
-        state = PkgAuthentication.RequestLogin(server, "auth", "challenge", "abc123\n", "", "")
-        @test PkgAuthentication.step(state) isa PkgAuthentication.ClaimToken
-        @test opened == ["https://juliahub.example.com/auth/response?abc123"]
-    finally
-        PkgAuthentication.clear_open_browser_hook()
-    end
+@testset "empty URL has its own message" begin
+    @test PkgAuthentication.url_error("", "https://juliahub.example.com") == "URL is empty"
 end

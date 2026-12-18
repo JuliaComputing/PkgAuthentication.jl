@@ -347,7 +347,9 @@ function initiate_browser_challenge(state::NoAuthentication)
         throw = false,
     )
     if response isa Downloads.Response && response.status == 200
-        return true, challenge, String(take!(output))
+        # The reply is the raw response string, which may end in a newline. Strip it
+        # once here so the login URL and the /claimtoken request use the same value.
+        return true, challenge, String(strip(String(take!(output))))
     else
         return false, challenge, response
     end
@@ -417,6 +419,10 @@ function step(state::NeedRefresh)::Union{HasNewToken, NoAuthentication}
                 assert_dict_keys(body, "access_token", "id_token"; msg = msg)
                 assert_dict_keys(body, "expires_in"; msg = msg)
                 assert_dict_keys(body, "expires", "expires_at"; msg = msg)
+            end
+            if haskey(body, "refresh_url")
+                # This is written to auth.toml, where Pkg itself also reads it
+                body["refresh_url"] = checked_refresh_url(body["refresh_url"], state.server)
             end
             @info("Successfully refreshed token")
             return HasNewToken(state.server, body)
@@ -503,8 +509,7 @@ function step(state::RequestLogin)::Union{ClaimToken, Failure}
     url = if is_device
         string(state.response["verification_uri_complete"])
     else
-        # The response is the raw body of the /challenge reply, which may end in a newline
-        "$(state.server)/$(state.auth_suffix)/response?$(strip(state.response))"
+        "$(state.server)/$(state.auth_suffix)/response?$(state.response)"
     end
     # The URL is (partly) chosen by the server; it is handed to the OS to open.
     msg = url_error(url, state.server)
@@ -833,7 +838,11 @@ end
 # reserved characters, plus '%' for percent-encoding. Notably excludes whitespace,
 # control characters, non-ASCII characters, and `"`, `\`, `<`, `>`, `^`, `|`,
 # `` ` ``, `{`, `}` (which have special meaning to shells and to cmd.exe).
-const SAFE_URL_REGEX = r"^[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+$"
+const SAFE_URL_REGEX = r"^[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+\z"
+
+# A host name (letters, digits, '-', '_', '.'), IPv4 address or bracketed IPv6
+# address, optionally followed by a port number.
+const HOST_PORT_REGEX = r"^(?:[A-Za-z0-9_](?:[A-Za-z0-9\-_.]*[A-Za-z0-9_])?|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?\z"
 
 """
     url_error(url, server) -> Union{Nothing, String}
@@ -847,6 +856,7 @@ The URL must be an absolute `https://` URL (or `http://` if `server` itself uses
 """
 function url_error(url, server::AbstractString)
     url isa AbstractString || return "expected a string, got $(typeof(url))"
+    isempty(url) && return "URL is empty"
     occursin(SAFE_URL_REGEX, url) || return "URL contains characters that are not allowed"
     m = match(r"^([A-Za-z][A-Za-z0-9+.\-]*)://([^/?#]*)", url)
     m === nothing && return "not an absolute URL"
@@ -858,12 +868,11 @@ function url_error(url, server::AbstractString)
     # no userinfo ("user@host"), which could disguise the real host.
     occursin(HOST_PORT_REGEX, m.captures[2]) ||
         return "URL must have a plain host name, got '$(m.captures[2])'"
+    port = match(r":([0-9]+)\z", m.captures[2])
+    (port === nothing || parse(Int, port.captures[1]) <= 65535) ||
+        return "URL has an invalid port number"
     return nothing
 end
-
-# A host name (letters, digits, '-', '_', '.'), IPv4 address or bracketed IPv6
-# address, optionally followed by a port number.
-const HOST_PORT_REGEX = r"^(?:[A-Za-z0-9_](?:[A-Za-z0-9\-_.]*[A-Za-z0-9_])?|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?$"
 
 """
     checked_refresh_url(url, server) -> String
@@ -878,21 +887,6 @@ function checked_refresh_url(url, server::AbstractString)
     msg === nothing && return String(url)
     @warn "Ignoring refresh URL from authentication server; you will need to log in again when the token expires: $msg"
     return ""
-end
-
-@static if Sys.iswindows()
-    # Opens the URL with its default handler, without going through cmd.exe.
-    function shell_open(url::AbstractString)
-        SW_SHOWNORMAL = Cint(1)
-        r = ccall(
-            (:ShellExecuteW, "shell32"), stdcall, Ptr{Cvoid},
-            (Ptr{Cvoid}, Cwstring, Cwstring, Ptr{Cvoid}, Ptr{Cvoid}, Cint),
-            C_NULL, "open", url, C_NULL, C_NULL, SW_SHOWNORMAL,
-        )
-        # ShellExecuteW returns a value greater than 32 on success
-        UInt(r) > 32 || error("ShellExecuteW failed with code $(UInt(r))")
-        return nothing
-    end
 end
 
 const OPEN_BROWSER_HOOK = Ref{Union{Base.Callable, Nothing}}(nothing)
@@ -936,9 +930,7 @@ function open_browser(url::AbstractString)
                 @info "error executing browser hook" exception = (err, catch_backtrace())
                 return false
             end
-        elseif Sys.iswindows()
-            shell_open(url)
-        elseif detectwsl()
+        elseif Sys.iswindows() || detectwsl()
             # Hand the URL to the Windows default handler without cmd.exe, which
             # would interpret characters such as & and | in the URL.
             run(`rundll32.exe url.dll,FileProtocolHandler $url`; wait = false)
