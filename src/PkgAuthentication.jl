@@ -267,7 +267,22 @@ end
 function step(state::NoAuthentication)::Union{RequestLogin, Failure}
     auth_config = get_auth_configuration(state)
     scope = get(auth_config, "device_token_scope", nothing)
-    success, challenge, body_or_response = if "device" in get(auth_config, "auth_flows", [])
+    is_device = "device" in get(auth_config, "auth_flows", [])
+    if is_device
+        # These endpoints come from the server's reply and are sent the device code,
+        # so they must be well-formed http(s) URLs. (The refresh URL is only needed
+        # later; an invalid one is dropped below rather than failing the login.)
+        for key in ("device_authorization_endpoint", "device_token_endpoint")
+            msg = url_error(auth_config[key], state.server)
+            msg === nothing || return GenericError("Invalid `$key` in auth configuration: $msg")
+        end
+    end
+    refresh_url = if is_device
+        checked_refresh_url(get(auth_config, "device_token_refresh_url", ""), state.server)
+    else
+        ""
+    end
+    success, challenge, body_or_response = if is_device
         fetch_device_code(state, auth_config["device_authorization_endpoint"], scope)
     else
         initiate_browser_challenge(state)
@@ -279,7 +294,7 @@ function step(state::NoAuthentication)::Union{RequestLogin, Failure}
             challenge,
             body_or_response,
             get(auth_config, "device_token_endpoint", ""),
-            get(auth_config, "device_token_refresh_url", ""),
+            refresh_url,
         )
     else
         return HttpError(body_or_response)
@@ -333,7 +348,9 @@ function initiate_browser_challenge(state::NoAuthentication)
         throw = false,
     )
     if response isa Downloads.Response && response.status == 200
-        return true, challenge, String(take!(output))
+        # The reply is the raw response string, which may end in a newline. Strip it
+        # once here so the login URL and the /claimtoken request use the same value.
+        return true, challenge, String(strip(String(take!(output))))
     else
         return false, challenge, response
     end
@@ -378,10 +395,18 @@ Base.show(io::IO, s::NeedRefresh) =
     print(io, "NeedRefresh($(s.server), $(s.auth_suffix), <REDACTED>)")
 
 function step(state::NeedRefresh)::Union{HasNewToken, NoAuthentication}
+    refresh_url = state.token["refresh_url"]
+    msg = url_error(refresh_url, state.server)
+    if msg !== nothing
+        # Do not send the refresh token to an invalid URL (e.g. one stored in an
+        # auth.toml written by an older version); authenticate from scratch instead.
+        @warn "Ignoring stored refresh URL: $msg"
+        return NoAuthentication(state.server, state.auth_suffix)
+    end
     refresh_token = state.token["refresh_token"]
     output = IOBuffer()
     response = Downloads.request(
-        state.token["refresh_url"];
+        refresh_url;
         method = "GET",
         headers = ["Authorization" => "Bearer $refresh_token"],
         output = output,
@@ -395,6 +420,10 @@ function step(state::NeedRefresh)::Union{HasNewToken, NoAuthentication}
                 assert_dict_keys(body, "access_token", "id_token"; msg = msg)
                 assert_dict_keys(body, "expires_in"; msg = msg)
                 assert_dict_keys(body, "expires", "expires_at"; msg = msg)
+            end
+            if haskey(body, "refresh_url")
+                # This is written to auth.toml, where Pkg itself also reads it
+                body["refresh_url"] = checked_refresh_url(body["refresh_url"], state.server)
             end
             @info("Successfully refreshed token")
             return HasNewToken(state.server, body)
@@ -480,6 +509,9 @@ function step(state::RequestLogin)::Union{ClaimToken, Failure}
     else
         "$(state.server)/$(state.auth_suffix)/response?$(state.response)"
     end
+    # The URL is (partly) chosen by the server; it is handed to the OS to open.
+    msg = url_error(url, state.server)
+    msg === nothing || return GenericError("Refusing to open login URL from server: $msg")
 
     success = open_browser(url)
     if success && is_device
@@ -628,7 +660,11 @@ function step(state::ClaimToken)::Union{ClaimToken, HasNewToken, Failure}
         end
 
         if haskey(body, "token")
-            return HasNewToken(state.server, body["token"])
+            token = body["token"]
+            if token isa AbstractDict && haskey(token, "refresh_url")
+                token["refresh_url"] = checked_refresh_url(token["refresh_url"], state.server)
+            end
+            return HasNewToken(state.server, token)
         elseif haskey(body, "expiry") # time at which the response/challenge pair will expire on the server
             return ClaimToken(
                 state.server,
@@ -866,6 +902,61 @@ function token_path(url::AbstractString)
     return get(ENV, "JULIA_PKG_TOKEN_PATH", default)
 end
 
+# Characters allowed in URLs received from the server: the RFC 3986 unreserved and
+# reserved characters, plus '%' for percent-encoding. Notably excludes whitespace,
+# control characters, non-ASCII characters, and `"`, `\`, `<`, `>`, `^`, `|`,
+# `` ` ``, `{`, `}` (which have special meaning to shells and to cmd.exe).
+const SAFE_URL_REGEX = r"^[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+\z"
+
+# A host name (letters, digits, '-', '_', '.'), IPv4 address or bracketed IPv6
+# address, optionally followed by a port number.
+const HOST_PORT_REGEX = r"^(?:[A-Za-z0-9_](?:[A-Za-z0-9\-_.]*[A-Za-z0-9_])?|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?\z"
+
+"""
+    url_error(url, server) -> Union{Nothing, String}
+
+Checks a URL received from the authentication `server` (an endpoint from its
+configuration, a stored refresh URL, or a login page to open in the browser).
+Returns `nothing` if it is acceptable, or a message explaining why it is not.
+
+The URL must be an absolute `https://` URL (or `http://` if `server` itself uses
+`http://`, e.g. for local testing) made up only of characters valid in a URL.
+"""
+function url_error(url, server::AbstractString)
+    url isa AbstractString || return "expected a string, got $(typeof(url))"
+    isempty(url) && return "URL is empty"
+    occursin(SAFE_URL_REGEX, url) || return "URL contains characters that are not allowed"
+    m = match(r"^([A-Za-z][A-Za-z0-9+.\-]*)://([^/?#]*)", url)
+    m === nothing && return "not an absolute URL"
+    scheme = lowercase(m.captures[1])
+    allowed = startswith(lowercase(server), "http://") ? ("https", "http") : ("https",)
+    scheme in allowed ||
+        return "URL scheme must be $(join(allowed, " or ")), got '$(scheme)'"
+    # The authority must be a plain host name or IP address with an optional port:
+    # no userinfo ("user@host"), which could disguise the real host.
+    occursin(HOST_PORT_REGEX, m.captures[2]) ||
+        return "URL must have a plain host name, got '$(m.captures[2])'"
+    port = match(r":([0-9]+)\z", m.captures[2])
+    (port === nothing || parse(Int, port.captures[1]) <= 65535) ||
+        return "URL has an invalid port number"
+    return nothing
+end
+
+"""
+    checked_refresh_url(url, server) -> String
+
+Returns `url` if it passes [`url_error`](@ref), or an empty string (with a warning)
+otherwise. The refresh URL is stored in auth.toml and later sent the refresh token,
+both by PkgAuthentication and by Pkg itself, so an invalid one must not be stored.
+An empty refresh URL makes the next refresh fail, which leads to a fresh login.
+"""
+function checked_refresh_url(url, server::AbstractString)
+    msg = url_error(url, server)
+    msg === nothing && return String(url)
+    @warn "Ignoring refresh URL from authentication server; you will need to log in again when the token expires: $msg"
+    return ""
+end
+
 const OPEN_BROWSER_HOOK = Ref{Union{Base.Callable, Nothing}}(nothing)
 
 function register_open_browser_hook(f::Base.Callable)
@@ -881,6 +972,11 @@ end
 
 function open_browser(url::AbstractString)
     assert_interactive_allowed()
+    # Defense in depth: callers should already have validated the URL against the
+    # server with url_error. Never hand anything but a plain http(s) URL to the OS.
+    if !occursin(SAFE_URL_REGEX, url) || !occursin(r"^https?://"i, url)
+        throw(ArgumentError("Refusing to open a URL that is not a plain http(s) URL."))
+    end
     @debug "opening auth in browser"
     printstyled(
         "Authentication required: please authenticate in browser.\n";
@@ -903,7 +999,9 @@ function open_browser(url::AbstractString)
                 return false
             end
         elseif Sys.iswindows() || detectwsl()
-            run(`cmd.exe /c "start $url"`; wait = false)
+            # Hand the URL to the Windows default handler without cmd.exe, which
+            # would interpret characters such as & and | in the URL.
+            run(`rundll32.exe url.dll,FileProtocolHandler $url`; wait = false)
         elseif Sys.isapple()
             run(`open $url`; wait = false)
         elseif Sys.islinux() || Sys.isbsd()
